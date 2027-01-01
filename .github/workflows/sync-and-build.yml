@@ -112,6 +112,13 @@ jobs:
           done
           exit 1
 
+      - name: Patch session/read model availability
+        run: |
+          set -eux
+          grep -q 'modelAvailability: "current"' apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts
+          sed -i 's/modelAvailability: "current"/modelAvailability: "all"/g' apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts
+          grep -c 'modelAvailability: "all"' apps/zcode-cli/packages/bootstrap/src/zcode-protocol/server-operations.ts
+
       - name: Build Agent CLI (TUI + Agent)
         run: pnpm --filter @zcode/cli... build
 
