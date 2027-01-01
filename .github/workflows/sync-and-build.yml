@@ -1,0 +1,200 @@
+name: sync-upstream-and-build-cli
+
+on:
+  schedule:
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even when CLI version is not greater than the last built version"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: zcode-cli-sync
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Check upstream CLI version
+    runs-on: ubuntu-latest
+    outputs:
+      upstream_sha: ${{ steps.check.outputs.upstream_sha }}
+      cli_version: ${{ steps.check.outputs.cli_version }}
+      current_version: ${{ steps.check.outputs.current_version }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: zcode-cli
+
+      - name: Compare upstream CLI version with last built version
+        id: check
+        run: |
+          set -euo pipefail
+          UP=$(git ls-remote https://github.com/zai-org/ZCode.git refs/heads/main | awk '{print $1}')
+          test -n "$UP"
+
+          CLI_VERSION=$(curl -fsSL "https://raw.githubusercontent.com/zai-org/ZCode/${UP}/apps/zcode-cli/package.json" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["version"])')
+          test -n "$CLI_VERSION"
+
+          CUR=""
+          if [ -f .zcode-cli-version ]; then
+            CUR=$(tr -d '[:space:]' < .zcode-cli-version)
+          fi
+
+          if [ -z "$CUR" ]; then
+            BUILD=true
+          elif [ "$CLI_VERSION" = "$CUR" ]; then
+            BUILD=false
+          elif [ "$(printf '%s\n%s\n' "$CUR" "$CLI_VERSION" | sort -V | tail -1)" = "$CLI_VERSION" ]; then
+            BUILD=true
+          else
+            BUILD=false
+          fi
+
+          if [ "$FORCE" = "true" ]; then
+            BUILD=true
+          fi
+
+          {
+            echo "upstream_sha=$UP"
+            echo "cli_version=$CLI_VERSION"
+            echo "current_version=$CUR"
+            echo "build=$BUILD"
+          } >> "$GITHUB_OUTPUT"
+          echo "upstream=$UP cli_version=$CLI_VERSION last_built=${CUR:-none} build=$BUILD"
+        env:
+          FORCE: ${{ inputs.force }}
+
+  build:
+    name: Build Agent CLI (linux-x64)
+    needs: resolve
+    if: ${{ needs.resolve.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout upstream source
+        uses: actions/checkout@v7
+        with:
+          repository: zai-org/ZCode
+          ref: ${{ needs.resolve.outputs.upstream_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24.14.0
+
+      - name: Install pinned pnpm
+        run: npm install --global pnpm@10.33.2
+
+      - name: Tool versions
+        run: |
+          node --version
+          pnpm --version
+          git rev-parse HEAD
+
+      - name: Install workspace dependencies
+        run: |
+          set -eux
+          for attempt in 1 2 3; do
+            if pnpm install --frozen-lockfile; then
+              exit 0
+            fi
+            echo "pnpm install failed (attempt ${attempt}), cleaning node_modules and retrying"
+            rm -rf node_modules
+            sleep 5
+          done
+          exit 1
+
+      - name: Build Agent CLI (TUI + Agent)
+        run: pnpm --filter @zcode/cli... build
+
+      - name: Stage TUI runtime (darwin-arm64)
+        run: |
+          set -eux
+          mkdir -p node_modules/@mbears/opentui-core-darwin-arm64
+          curl -fsSL https://registry.npmjs.org/@mbears/opentui-core-darwin-arm64/-/opentui-core-darwin-arm64-0.2.15.tgz \
+            | tar -xzf - -C node_modules/@mbears/opentui-core-darwin-arm64 --strip-components=1
+          pnpm exec tsc -b packages/shared --force
+          node --input-type=module - <<'NODE'
+          import { collectSeaTuiAssets, seaTuiAssetPrefix } from "./apps/zcode-cli/packages/cli/scripts/sea-tui-assets.mjs";
+          import { cp, mkdir, rm } from "node:fs/promises";
+          import { dirname, resolve } from "node:path";
+
+          const target = "darwin-arm64";
+          const stagingDirectory = resolve("out-tui-staging");
+          const { assets, manifest } = await collectSeaTuiAssets({
+            root: resolve("apps/zcode-cli"),
+            stagingDirectory,
+            target,
+          });
+          const destRoot = resolve("apps/zcode-cli/packages/cli/dist");
+          const seen = new Set();
+          for (const file of manifest.files) {
+            if (seen.has(file.path)) continue;
+            seen.add(file.path);
+            const source = assets[`${seaTuiAssetPrefix}${file.path}`];
+            if (!source) throw new Error(`missing staged asset for ${file.path}`);
+            const destination = resolve(destRoot, file.path);
+            await mkdir(dirname(destination), { recursive: true });
+            await cp(source, destination);
+          }
+          await rm(stagingDirectory, { recursive: true, force: true });
+          console.log(`[stage-tui] copied ${seen.size} files for ${target}`);
+          NODE
+
+      - name: Verify entrypoint
+        run: |
+          set -eux
+          ls -la apps/zcode-cli/packages/cli/dist
+          node apps/zcode-cli/packages/cli/dist/zcode.cjs --version
+          node apps/zcode-cli/packages/cli/dist/zcode.cjs doctor --json > doctor.json || true
+          cat doctor.json || true
+
+      - name: Package artifact
+        run: |
+          set -eux
+          UP=$(git rev-parse --short HEAD)
+          mkdir -p out
+          cp -R apps/zcode-cli/packages/cli/dist out/dist
+          [ -f doctor.json ] && cp doctor.json out/ || true
+          tar -czf "zcode-cli-darwin-arm64-$UP.tar.gz" -C out .
+          ls -la zcode-cli-darwin-arm64-*.tar.gz
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zcode-cli-v${{ needs.resolve.outputs.cli_version }}-darwin-arm64-${{ needs.resolve.outputs.upstream_sha }}
+          path: zcode-cli-darwin-arm64-*.tar.gz
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Record built CLI version
+        if: ${{ success() }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CLI_VERSION: ${{ needs.resolve.outputs.cli_version }}
+        run: |
+          set -euo pipefail
+          FILE_PATH=".zcode-cli-version"
+          API="repos/${GITHUB_REPOSITORY}/contents/${FILE_PATH}"
+          EXISTING_SHA=$(gh api "${API}?ref=zcode-cli" --jq '.sha' 2>/dev/null || true)
+          CONTENT=$(printf '%s\n' "${CLI_VERSION}" | base64 | tr -d '\n')
+          if [ -n "${EXISTING_SHA}" ]; then
+            gh api "${API}" -X PUT \
+              -f message="ci: record built CLI version ${CLI_VERSION}" \
+              -f content="${CONTENT}" \
+              -f sha="${EXISTING_SHA}" \
+              -f branch=zcode-cli >/dev/null
+          else
+            gh api "${API}" -X PUT \
+              -f message="ci: record built CLI version ${CLI_VERSION}" \
+              -f content="${CONTENT}" \
+              -f branch=zcode-cli >/dev/null
+          fi
+          echo "recorded CLI version ${CLI_VERSION} on zcode-cli"
